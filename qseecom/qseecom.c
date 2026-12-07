@@ -9784,21 +9784,33 @@ static int qseecom_register_heap_shmbridge(struct platform_device *pdev,
 	uint32_t ns_vmids[] = {VMID_HLOS};
 	uint32_t ns_vm_perms[] = {PERM_READ | PERM_WRITE};
 
+	/*
+	 * A platform does not have to describe every TEE heap.  The 4.19 SDM845
+	 * QSEECOM driver treats a missing user-contiguous heap as a warning and
+	 * keeps the other bridges;  fajita has no user-contiguous region, so
+	 * follow the same rule instead of failing the whole probe.
+	 */
+	if (!of_find_property(pdev->dev.of_node, heap_mem_region_name, NULL)) {
+		pr_warn("heap %s is not described, no shmbridge created\n",
+			heap_mem_region_name);
+		return 0;
+	}
+
 	node = of_parse_phandle(pdev->dev.of_node, heap_mem_region_name, 0);
 	if (!node) {
-		pr_err("unable to parse memory-region of heap %d\n", heap_mem_region_name);
+		pr_err("unable to parse memory-region of heap %s\n", heap_mem_region_name);
 		return -EINVAL;
 	}
 	rmem = of_reserved_mem_lookup(node);
 	if (!rmem) {
-		pr_err("unable to acquire memory-region of heap %d\n", heap_mem_region_name);
+		pr_err("unable to acquire memory-region of heap %s\n", heap_mem_region_name);
 		return -EINVAL;
 	}
 
 	heap_pa = rmem->base;
 	heap_size = (size_t)rmem->size;
 
-	pr_debug("get heap %d info: shmbridge created\n", heap_mem_region_name);
+	pr_debug("get heap %s info: shmbridge created\n", heap_mem_region_name);
 	return qtee_shmbridge_register(heap_pa,
 			heap_size, ns_vmids, ns_vm_perms, 1,
 			PERM_READ | PERM_WRITE, handle);
@@ -9831,9 +9843,12 @@ static int qseecom_register_shmbridge(struct platform_device *pdev)
 
 static void qseecom_deregister_shmbridge(void)
 {
-	qtee_shmbridge_deregister(qseecom.user_contig_bridge_handle);
-	qtee_shmbridge_deregister(qseecom.qseecom_bridge_handle);
-	qtee_shmbridge_deregister(qseecom.ta_bridge_handle);
+	if (qseecom.user_contig_bridge_handle)
+		qtee_shmbridge_deregister(qseecom.user_contig_bridge_handle);
+	if (qseecom.qseecom_bridge_handle)
+		qtee_shmbridge_deregister(qseecom.qseecom_bridge_handle);
+	if (qseecom.ta_bridge_handle)
+		qtee_shmbridge_deregister(qseecom.ta_bridge_handle);
 }
 
 #if IS_ENABLED(CONFIG_QSEECOM_PROXY)
@@ -10104,6 +10119,7 @@ static const struct of_device_id qseecom_match[] = {
 	},
 	{}
 };
+MODULE_DEVICE_TABLE(of, qseecom_match);
 
 static struct platform_driver qseecom_plat_driver = {
 	.probe = qseecom_probe,
