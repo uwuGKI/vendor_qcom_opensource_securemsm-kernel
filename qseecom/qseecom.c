@@ -356,7 +356,7 @@ struct qseecom_control {
 	uint32_t app_block_ref_cnt;
 	wait_queue_head_t app_block_wq;
 	atomic_t qseecom_state;
-	int is_apps_region_protected;
+	bool is_apps_region_protected;
 	bool smcinvoke_support;
 	uint64_t qseecom_bridge_handle;
 	uint64_t ta_bridge_handle;
@@ -489,12 +489,23 @@ static int qseecom_query_ce_info(struct qseecom_dev_handle *data,
 static int __qseecom_unload_app(struct qseecom_dev_handle *data,
 				uint32_t app_id);
 
-static int __maybe_unused get_qseecom_keymaster_status(char *str)
+#ifdef MODULE
+/* First-stage init forwards the stock bootloader's androidboot.keymaster. */
+module_param_named(bootloader_region_protected,
+		   qseecom.is_apps_region_protected, bool, 0);
+MODULE_PARM_DESC(bootloader_region_protected,
+		 "Bootloader already protected the secure app region");
+#else
+static int __init get_qseecom_keymaster_status(char *str)
 {
-	get_option(&str, &qseecom.is_apps_region_protected);
+	int status = 0;
+
+	get_option(&str, &status);
+	qseecom.is_apps_region_protected = status != 0;
 	return 1;
 }
 __setup("androidboot.keymaster=", get_qseecom_keymaster_status);
+#endif
 
 static int __qseecom_alloc_coherent_buf(
 			uint32_t size, u8 **vaddr, phys_addr_t *paddr);
@@ -9509,8 +9520,11 @@ static int qseecom_send_app_region(struct platform_device *pdev)
 	size_t cmd_len;
 	int rc = 0;
 
+	if (qseecom.is_apps_region_protected) {
+		dev_info(&pdev->dev, "secure app region already protected by bootloader\n");
+		return 0;
+	}
 	if (qseecom.qsee_version < QSEE_VERSION_02 ||
-		qseecom.is_apps_region_protected ||
 		qseecom.appsbl_qseecom_support)
 		return 0;
 
