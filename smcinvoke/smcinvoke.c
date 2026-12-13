@@ -25,7 +25,7 @@
 #include <linux/mem-buf.h>
 #include <linux/of_platform.h>
 #include <linux/firmware.h>
-#include <linux/qcom_scm.h>
+#include <platform/linux/qcom_scm.h>
 #include <linux/freezer.h>
 #include <asm/cacheflush.h>
 #include <soc/qcom/qseecomi.h>
