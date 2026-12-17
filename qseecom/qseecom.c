@@ -9624,14 +9624,6 @@ static int qseecom_init_dev(struct platform_device *pdev)
 		pr_err("qseecom failed to set dma mask %d\n", rc);
 		goto exit_del_cdev;
 	}
-	if (!qseecom.dev->dma_parms) {
-		qseecom.dev->dma_parms =
-			kzalloc(sizeof(*qseecom.dev->dma_parms), GFP_KERNEL);
-		if (!qseecom.dev->dma_parms) {
-			rc = -ENOMEM;
-			goto exit_del_cdev;
-		}
-	}
 	dma_set_max_seg_size(qseecom.dev, DMA_BIT_MASK(32));
 	rc = of_reserved_mem_device_init_by_idx(&pdev->dev,
 					(&pdev->dev)->of_node, 0);
@@ -9655,8 +9647,6 @@ exit_unreg_chrdev_region:
 
 static void qseecom_deinit_dev(void)
 {
-	kfree(qseecom.dev->dma_parms);
-	qseecom.dev->dma_parms = NULL;
 	cdev_del(&qseecom.cdev);
 	device_destroy(qseecom.driver_class, qseecom.qseecom_device_no);
 	class_destroy(qseecom.driver_class);
