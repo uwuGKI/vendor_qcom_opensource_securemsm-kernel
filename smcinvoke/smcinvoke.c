@@ -21,16 +21,556 @@
 #include <linux/delay.h>
 #include <linux/kref.h>
 #include <linux/signal.h>
-#include <linux/msm_ion.h>
-#include <linux/mem-buf.h>
+#include <linux/genalloc.h>
+#include <linux/iommu.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/seqlock.h>
+#include <linux/smp.h>
 #include <linux/firmware.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/freezer.h>
 #include <linux/ratelimit.h>
 #include <asm/cacheflush.h>
 #include <soc/qcom/qseecomi.h>
 #include <linux/qtee_shmbridge.h>
+
+struct aston_shmb_entry {
+	struct list_head node;
+	phys_addr_t paddr;
+	size_t size;
+	u64 handle;
+	void *dyn_vaddr;
+	int refcnt;
+};
+
+static DEFINE_MUTEX(g_aston_shmb_lock);
+static LIST_HEAD(g_aston_shmb_list);
+static struct gen_pool *g_aston_default_pool;
+static void *g_aston_default_vaddr;
+static phys_addr_t g_aston_default_paddr;
+static size_t g_aston_default_size;
+static u64 g_aston_default_handle;
+
+static bool smcinvoke_aston_r6_guard;
+static bool smcinvoke_aston_r7_guard;
+static bool smcinvoke_aston_r8_guard;
+module_param_named(r6_guard, smcinvoke_aston_r6_guard, bool, 0444);
+module_param_named(r7_guard, smcinvoke_aston_r7_guard, bool, 0444);
+module_param_named(r8_guard, smcinvoke_aston_r8_guard, bool, 0444);
+
+struct aston_smci_active {
+	atomic_t in_use;
+	seqcount_t pub_seq;
+	u64 call_seq;
+	int cmd;
+	int pid;
+	int tid;
+	int cpu;
+	char comm[16];
+	u64 enter_ns;
+	u32 msg_tzhandle;
+	u32 msg_op;
+	u32 msg_counts;
+	s32 cb_result;
+};
+
+struct aston_smci_hist {
+	atomic_t write_busy;
+	seqcount_t pub_seq;
+	u64 call_seq;
+	int cmd;
+	int pid;
+	int tid;
+	int cpu;
+	char comm[16];
+	u64 enter_ns;
+	u64 done_ns;
+	int ret;
+	u64 resp_type;
+	s32 result;
+	u32 msg_tzhandle;
+	u32 msg_op;
+	u32 msg_counts;
+	s32 cb_result;
+	u32 inb_tzhandle;
+	u32 inb_op;
+	u32 inb_counts;
+};
+
+struct aston_smci_r6_audit {
+	atomic_t write_busy;
+	seqcount_t pub_seq;
+	u32 mask;
+	u32 counts;
+	u64 buf_len;
+	u32 b_offset;
+	u32 b_size;
+	int pid;
+	int tid;
+	char comm[16];
+};
+
+struct aston_smci_obs {
+	atomic64_t call_seq;
+	atomic64_t done_seq;
+	atomic_t inflight;
+	atomic64_t act_overflow;
+	atomic64_t hist_dropped;
+	atomic64_t bridge_create_cnt;
+	atomic64_t bridge_err_cnt;
+	atomic64_t r6_audit_cnt;
+	atomic64_t r6_pad24_only_cnt;
+	atomic64_t r6_reject_cnt;
+	atomic64_t r7_clean_cnt;
+	atomic64_t r7_defer_cnt;
+	atomic64_t r7_defer_oom_cnt;
+	atomic64_t r7_defer_oom_block_cnt;
+	atomic64_t r8_reject_cnt;
+	struct aston_smci_r6_audit r6_last;
+	struct aston_smci_active act[8];
+	struct aston_smci_hist hist[8];
+};
+
+static struct aston_smci_obs g_aston_smci_obs = {
+	.r6_last = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.r6_last.pub_seq) },
+	.act = {
+		[0] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[0].pub_seq) },
+		[1] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[1].pub_seq) },
+		[2] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[2].pub_seq) },
+		[3] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[3].pub_seq) },
+		[4] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[4].pub_seq) },
+		[5] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[5].pub_seq) },
+		[6] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[6].pub_seq) },
+		[7] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.act[7].pub_seq) },
+	},
+	.hist = {
+		[0] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[0].pub_seq) },
+		[1] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[1].pub_seq) },
+		[2] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[2].pub_seq) },
+		[3] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[3].pub_seq) },
+		[4] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[4].pub_seq) },
+		[5] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[5].pub_seq) },
+		[6] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[6].pub_seq) },
+		[7] = { .pub_seq = SEQCNT_ZERO(g_aston_smci_obs.hist[7].pub_seq) },
+	},
+};
+static struct proc_dir_entry *g_aston_smci_proc;
+
+static int aston_smcinvoke_state_show(struct seq_file *m, void *v)
+{
+	int i, tr, ci;
+	struct aston_smci_r6_audit r6s;
+	unsigned int r6_s1 = 0;
+	bool r6_ok = false;
+	(void)v;
+	seq_printf(m, "smci: scope=invoke_cmd_handler_only r6_guard=%u r7_guard=%u r8_guard=%u "
+		   "inflight=%d total_calls=%lld done_calls=%lld "
+		   "act_overflow=%lld hist_dropped=%lld bridge_ok=%lld bridge_err=%lld "
+		   "r6_audit=%lld r6_pad24=%lld r6_rej=%lld "
+		   "r7_clean=%lld r7_defer=%lld r7_defer_oom=%lld r7_oom_blk=%lld r8_rej=%lld\n",
+		   READ_ONCE(smcinvoke_aston_r6_guard) ? 1U : 0U,
+		   READ_ONCE(smcinvoke_aston_r7_guard) ? 1U : 0U,
+		   READ_ONCE(smcinvoke_aston_r8_guard) ? 1U : 0U,
+		   atomic_read(&g_aston_smci_obs.inflight),
+		   (long long)atomic64_read(&g_aston_smci_obs.call_seq),
+		   (long long)atomic64_read(&g_aston_smci_obs.done_seq),
+		   (long long)atomic64_read(&g_aston_smci_obs.act_overflow),
+		   (long long)atomic64_read(&g_aston_smci_obs.hist_dropped),
+		   (long long)atomic64_read(&g_aston_smci_obs.bridge_create_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.bridge_err_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r6_audit_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r6_pad24_only_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r6_reject_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r7_clean_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r7_defer_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r7_defer_oom_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r7_defer_oom_block_cnt),
+		   (long long)atomic64_read(&g_aston_smci_obs.r8_reject_cnt));
+	memset(&r6s, 0, sizeof(r6s));
+	for (tr = 0; tr < 8; tr++) {
+		r6_s1 = raw_read_seqcount(&g_aston_smci_obs.r6_last.pub_seq);
+		if (r6_s1 & 1U) {
+			cpu_relax();
+			continue;
+		}
+		r6s.mask     = READ_ONCE(g_aston_smci_obs.r6_last.mask);
+		r6s.counts   = READ_ONCE(g_aston_smci_obs.r6_last.counts);
+		r6s.buf_len  = READ_ONCE(g_aston_smci_obs.r6_last.buf_len);
+		r6s.b_offset = READ_ONCE(g_aston_smci_obs.r6_last.b_offset);
+		r6s.b_size   = READ_ONCE(g_aston_smci_obs.r6_last.b_size);
+		r6s.pid      = READ_ONCE(g_aston_smci_obs.r6_last.pid);
+		r6s.tid      = READ_ONCE(g_aston_smci_obs.r6_last.tid);
+		for (ci = 0; ci < (int)sizeof(r6s.comm); ci++)
+			r6s.comm[ci] = READ_ONCE(g_aston_smci_obs.r6_last.comm[ci]);
+		if (!read_seqcount_retry(&g_aston_smci_obs.r6_last.pub_seq, r6_s1)) {
+			r6_ok = true;
+			break;
+		}
+	}
+	if (r6_ok && r6s.mask) {
+		r6s.comm[sizeof(r6s.comm) - 1] = '\0';
+		seq_printf(m, "smci_r6_audit: mask=0x%x counts=0x%x buf_len=%llu b_off=%u b_sz=%u "
+			   "wire_ob=20 c_sizeof_ob=24 pid=%d tid=%d comm=%s\n",
+			   r6s.mask, r6s.counts, r6s.buf_len, r6s.b_offset, r6s.b_size,
+			   r6s.pid, r6s.tid, r6s.comm);
+	}
+	for (i = 0; i < 8; i++) {
+		struct aston_smci_active *a = &g_aston_smci_obs.act[i];
+		struct aston_smci_active snap;
+		unsigned int s1 = 0;
+		bool ok = false;
+		if (!atomic_read_acquire(&a->in_use))
+			continue;
+		for (tr = 0; tr < 8; tr++) {
+			s1 = raw_read_seqcount(&a->pub_seq);
+			if (s1 & 1U) {
+				cpu_relax();
+				continue;
+			}
+			snap.call_seq     = READ_ONCE(a->call_seq);
+			snap.cmd          = READ_ONCE(a->cmd);
+			snap.pid          = READ_ONCE(a->pid);
+			snap.tid          = READ_ONCE(a->tid);
+			snap.cpu          = READ_ONCE(a->cpu);
+			snap.enter_ns     = READ_ONCE(a->enter_ns);
+			snap.msg_tzhandle = READ_ONCE(a->msg_tzhandle);
+			snap.msg_op       = READ_ONCE(a->msg_op);
+			snap.msg_counts   = READ_ONCE(a->msg_counts);
+			snap.cb_result    = READ_ONCE(a->cb_result);
+			for (ci = 0; ci < (int)sizeof(snap.comm); ci++)
+				snap.comm[ci] = READ_ONCE(a->comm[ci]);
+			if (!read_seqcount_retry(&a->pub_seq, s1)) {
+				ok = true;
+				break;
+			}
+		}
+		if (!ok) {
+			seq_printf(m, "act[%d]: [TORN_ACTIVE seq1=%u]\n", i, s1);
+		} else if (snap.call_seq) {
+			snap.comm[sizeof(snap.comm) - 1] = '\0';
+			seq_printf(m, "act[%d]: seq=%llu cmd=%d pid=%d tid=%d cpu=%d comm=%s enter_ns=%llu "
+				   "tzh=0x%x op=0x%x cnt=0x%x cb_res=%d\n",
+				   i, snap.call_seq, snap.cmd, snap.pid, snap.tid, snap.cpu, snap.comm, snap.enter_ns,
+				   snap.msg_tzhandle, snap.msg_op, snap.msg_counts, snap.cb_result);
+		}
+	}
+	for (i = 0; i < 8; i++) {
+		struct aston_smci_hist *h = &g_aston_smci_obs.hist[i];
+		struct aston_smci_hist hsnap;
+		unsigned int s1 = 0;
+		bool ok = false;
+		for (tr = 0; tr < 8; tr++) {
+			s1 = raw_read_seqcount(&h->pub_seq);
+			if (s1 & 1U) {
+				cpu_relax();
+				continue;
+			}
+			hsnap.call_seq     = READ_ONCE(h->call_seq);
+			hsnap.cmd          = READ_ONCE(h->cmd);
+			hsnap.pid          = READ_ONCE(h->pid);
+			hsnap.tid          = READ_ONCE(h->tid);
+			hsnap.cpu          = READ_ONCE(h->cpu);
+			hsnap.enter_ns     = READ_ONCE(h->enter_ns);
+			hsnap.done_ns      = READ_ONCE(h->done_ns);
+			hsnap.ret          = READ_ONCE(h->ret);
+			hsnap.resp_type    = READ_ONCE(h->resp_type);
+			hsnap.result       = READ_ONCE(h->result);
+			hsnap.msg_tzhandle = READ_ONCE(h->msg_tzhandle);
+			hsnap.msg_op       = READ_ONCE(h->msg_op);
+			hsnap.msg_counts   = READ_ONCE(h->msg_counts);
+			hsnap.cb_result    = READ_ONCE(h->cb_result);
+			hsnap.inb_tzhandle = READ_ONCE(h->inb_tzhandle);
+			hsnap.inb_op       = READ_ONCE(h->inb_op);
+			hsnap.inb_counts   = READ_ONCE(h->inb_counts);
+			for (ci = 0; ci < (int)sizeof(hsnap.comm); ci++)
+				hsnap.comm[ci] = READ_ONCE(h->comm[ci]);
+			if (!read_seqcount_retry(&h->pub_seq, s1)) {
+				ok = true;
+				break;
+			}
+		}
+		if (!ok) {
+			seq_printf(m, "hist[%d]: [TORN_HIST seq1=%u]\n", i, s1);
+		} else if (hsnap.call_seq) {
+			hsnap.comm[sizeof(hsnap.comm) - 1] = '\0';
+			seq_printf(m, "hist[%d]: seq=%llu cmd=%d pid=%d tid=%d cpu=%d comm=%s "
+				   "enter_ns=%llu done_ns=%llu ret=%d resp=0x%llx res=%d "
+				   "tzh=0x%x op=0x%x cnt=0x%x cb_res=%d inb_tzh=0x%x inb_op=0x%x inb_cnt=0x%x\n",
+				   i, hsnap.call_seq, hsnap.cmd, hsnap.pid, hsnap.tid, hsnap.cpu, hsnap.comm,
+				   hsnap.enter_ns, hsnap.done_ns, hsnap.ret, hsnap.resp_type, hsnap.result,
+				   hsnap.msg_tzhandle, hsnap.msg_op, hsnap.msg_counts, hsnap.cb_result,
+				   hsnap.inb_tzhandle, hsnap.inb_op, hsnap.inb_counts);
+		}
+	}
+	return 0;
+}
+
+static int aston_shmbridge_init_default_locked(void)
+{
+	static const size_t try_sizes[] = { SZ_4M, SZ_2M, SZ_1M };
+	int i, ret;
+
+	if (g_aston_default_pool)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(try_sizes); i++) {
+		size_t sz = try_sizes[i];
+		unsigned int order = get_order(sz);
+		unsigned long va = __get_free_pages(GFP_KERNEL | __GFP_COMP | __GFP_ZERO, order);
+		phys_addr_t pa;
+		u64 h = 0;
+		struct gen_pool *pool;
+
+		if (!va)
+			continue;
+		pa = virt_to_phys((void *)va);
+		ret = qcom_tzmem_shm_bridge_create(pa, sz, &h);
+		if (ret) {
+			pr_err("aston_shmbridge: default bridge create failed ret=%d sz=0x%zx\n", ret, sz);
+			free_pages(va, order);
+			return ret;
+		}
+		pool = gen_pool_create(PAGE_SHIFT, -1);
+		if (!pool) {
+			qcom_tzmem_shm_bridge_delete(h);
+			free_pages(va, order);
+			return -ENOMEM;
+		}
+		gen_pool_set_algo(pool, gen_pool_best_fit, NULL);
+		ret = gen_pool_add_virt(pool, va, pa, sz, -1);
+		if (ret) {
+			gen_pool_destroy(pool);
+			qcom_tzmem_shm_bridge_delete(h);
+			free_pages(va, order);
+			return ret;
+		}
+		g_aston_default_pool = pool;
+		g_aston_default_vaddr = (void *)va;
+		g_aston_default_paddr = pa;
+		g_aston_default_size = sz;
+		g_aston_default_handle = h;
+		pr_info("aston_shmbridge: initialized WB cacheable default bridge paddr=0x%llx size=%zu KiB\n",
+			(unsigned long long)pa, sz >> 10);
+		return 0;
+	}
+	return -ENOMEM;
+}
+
+int aston_shmbridge_register(phys_addr_t paddr, size_t size, uint64_t *handle)
+{
+	size_t aligned = PAGE_ALIGN(size ? size : PAGE_SIZE);
+	phys_addr_t end_pa = paddr + (phys_addr_t)aligned;
+	bool strict = READ_ONCE(smcinvoke_aston_r8_guard);
+	struct aston_shmb_entry *e;
+	u64 h = 0;
+	int ret;
+
+	if (!handle)
+		return -EINVAL;
+	if (strict) {
+		if (!size || !PAGE_ALIGNED(paddr) || aligned < size ||
+		    check_add_overflow(paddr, (phys_addr_t)aligned, &end_pa)) {
+			atomic64_inc(&g_aston_smci_obs.r8_reject_cnt);
+			return -EINVAL;
+		}
+	}
+
+	mutex_lock(&g_aston_shmb_lock);
+	if (strict && g_aston_default_pool &&
+	    paddr < (g_aston_default_paddr + (phys_addr_t)g_aston_default_size) &&
+	    g_aston_default_paddr < end_pa) {
+		atomic64_inc(&g_aston_smci_obs.r8_reject_cnt);
+		mutex_unlock(&g_aston_shmb_lock);
+		return -EBUSY;
+	}
+	list_for_each_entry(e, &g_aston_shmb_list, node) {
+		phys_addr_t e_end = e->paddr + (phys_addr_t)e->size;
+		if (!e->dyn_vaddr && e->paddr <= paddr && end_pa <= e_end) {
+			e->refcnt++;
+			*handle = e->handle;
+			mutex_unlock(&g_aston_shmb_lock);
+			return 0;
+		}
+		if (strict && paddr < e_end && e->paddr < end_pa) {
+			atomic64_inc(&g_aston_smci_obs.r8_reject_cnt);
+			mutex_unlock(&g_aston_shmb_lock);
+			return -EBUSY;
+		}
+	}
+
+	ret = qcom_tzmem_shm_bridge_create(paddr, aligned, &h);
+	if (ret) {
+		atomic64_inc(&g_aston_smci_obs.bridge_err_cnt);
+		pr_err("aston_shmbridge_register: paddr=0x%llx size=0x%zx failed ret=%d\n",
+		       (unsigned long long)paddr, aligned, ret);
+		mutex_unlock(&g_aston_shmb_lock);
+		return ret;
+	}
+	atomic64_inc(&g_aston_smci_obs.bridge_create_cnt);
+
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		qcom_tzmem_shm_bridge_delete(h);
+		mutex_unlock(&g_aston_shmb_lock);
+		return -ENOMEM;
+	}
+	e->paddr = paddr;
+	e->size = aligned;
+	e->handle = h;
+	e->refcnt = 1;
+	list_add_tail(&e->node, &g_aston_shmb_list);
+	*handle = h;
+	mutex_unlock(&g_aston_shmb_lock);
+	return 0;
+}
+
+int aston_shmbridge_deregister(uint64_t handle)
+{
+	struct aston_shmb_entry *e, *tmp;
+
+	if (!handle)
+		return 0;
+
+	mutex_lock(&g_aston_shmb_lock);
+	list_for_each_entry_safe(e, tmp, &g_aston_shmb_list, node) {
+		if (e->handle == handle) {
+			if (--e->refcnt <= 0) {
+				list_del(&e->node);
+				mutex_unlock(&g_aston_shmb_lock);
+				qcom_tzmem_shm_bridge_delete(handle);
+				kfree(e);
+				return 0;
+			}
+			mutex_unlock(&g_aston_shmb_lock);
+			return 0;
+		}
+	}
+	mutex_unlock(&g_aston_shmb_lock);
+	qcom_tzmem_shm_bridge_delete(handle);
+	return 0;
+}
+
+int aston_shmbridge_alloc(size_t size, struct qtee_shm *shm)
+{
+	size_t aligned = PAGE_ALIGN(size ? size : PAGE_SIZE);
+	void *dva;
+	phys_addr_t dpa;
+	struct aston_shmb_entry *e;
+	u64 dh = 0;
+	int ret;
+
+	if (!shm)
+		return -EINVAL;
+	memset(shm, 0, sizeof(*shm));
+
+	mutex_lock(&g_aston_shmb_lock);
+	ret = aston_shmbridge_init_default_locked();
+	if (!ret && g_aston_default_pool && aligned <= (g_aston_default_size >> 1)) {
+		unsigned long va = gen_pool_alloc(g_aston_default_pool, aligned);
+		if (va) {
+			memset((void *)va, 0, aligned);
+			shm->vaddr = (void *)va;
+			shm->paddr = gen_pool_virt_to_phys(g_aston_default_pool, va);
+			shm->size = aligned;
+			mutex_unlock(&g_aston_shmb_lock);
+			return 0;
+		}
+	}
+	mutex_unlock(&g_aston_shmb_lock);
+
+	dva = alloc_pages_exact(aligned, GFP_KERNEL | __GFP_ZERO);
+	if (!dva)
+		return -ENOMEM;
+	dpa = virt_to_phys(dva);
+
+	mutex_lock(&g_aston_shmb_lock);
+	ret = qcom_tzmem_shm_bridge_create(dpa, aligned, &dh);
+	if (ret) {
+		mutex_unlock(&g_aston_shmb_lock);
+		free_pages_exact(dva, aligned);
+		return ret;
+	}
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		qcom_tzmem_shm_bridge_delete(dh);
+		mutex_unlock(&g_aston_shmb_lock);
+		free_pages_exact(dva, aligned);
+		return -ENOMEM;
+	}
+	e->paddr = dpa;
+	e->size = aligned;
+	e->handle = dh;
+	e->dyn_vaddr = dva;
+	e->refcnt = 1;
+	list_add_tail(&e->node, &g_aston_shmb_list);
+	mutex_unlock(&g_aston_shmb_lock);
+
+	shm->vaddr = dva;
+	shm->paddr = dpa;
+	shm->size = aligned;
+	return 0;
+}
+
+void aston_shmbridge_free(struct qtee_shm *shm)
+{
+	struct aston_shmb_entry *e, *tmp;
+
+	if (!shm || !shm->vaddr)
+		return;
+
+	mutex_lock(&g_aston_shmb_lock);
+	if (g_aston_default_pool &&
+	    (unsigned long)shm->vaddr >= (unsigned long)g_aston_default_vaddr &&
+	    (unsigned long)shm->vaddr < (unsigned long)g_aston_default_vaddr + g_aston_default_size) {
+		gen_pool_free(g_aston_default_pool, (unsigned long)shm->vaddr, shm->size);
+		mutex_unlock(&g_aston_shmb_lock);
+		memset(shm, 0, sizeof(*shm));
+		return;
+	}
+
+	list_for_each_entry_safe(e, tmp, &g_aston_shmb_list, node) {
+		if (e->dyn_vaddr == shm->vaddr) {
+			u64 h = e->handle;
+			size_t sz = e->size;
+			void *va = e->dyn_vaddr;
+
+			if (READ_ONCE(smcinvoke_aston_r8_guard) && --e->refcnt > 0) {
+				mutex_unlock(&g_aston_shmb_lock);
+				memset(shm, 0, sizeof(*shm));
+				return;
+			}
+			list_del(&e->node);
+			mutex_unlock(&g_aston_shmb_lock);
+			qcom_tzmem_shm_bridge_delete(h);
+			free_pages_exact(va, sz);
+			kfree(e);
+			memset(shm, 0, sizeof(*shm));
+			return;
+		}
+	}
+	mutex_unlock(&g_aston_shmb_lock);
+	memset(shm, 0, sizeof(*shm));
+}
+
+void aston_shmbridge_cache_clean_inval(struct qtee_shm *shm)
+{
+	unsigned long start, end, addr;
+
+	if (!shm || !shm->vaddr || !shm->size)
+		return;
+
+	start = (unsigned long)shm->vaddr & ~(63UL);
+	end = ALIGN((unsigned long)shm->vaddr + shm->size, 64UL);
+	for (addr = start; addr < end; addr += 64UL)
+		asm volatile("dc civac, %0" :: "r"(addr) : "memory");
+	dsb(sy);
+}
 #include <linux/kthread.h>
 #include "smcinvoke.h"
 #include "smcinvoke_object.h"
@@ -237,7 +777,7 @@ struct smcinvoke_msg_hdr {
 struct smcinvoke_tzcb_req {
 	int32_t result;
 	struct smcinvoke_msg_hdr hdr;
-	union smcinvoke_tz_args args[0];
+	union smcinvoke_tz_args args[];
 };
 
 struct smcinvoke_file_data {
@@ -305,6 +845,7 @@ struct smcinvoke_mem_obj {
 	size_t p_addr_len;
 	struct list_head list;
 	uint64_t shmbridge_handle;
+	bool stale_bridge_pending;
 };
 
 static LIST_HEAD(g_bridge_postprocess);
@@ -499,7 +1040,8 @@ static void smcinvoke_shmbridge_post_process(void)
 				} else {
 					pr_debug("SHM deletion: Handle:%#llx\n",
 							handle);
-					dma_buf_put(dmabuf_to_free);
+					if (dmabuf_to_free)
+						dma_buf_put(dmabuf_to_free);
 				}
 			} while (-EBUSY == ret);
 		}
@@ -776,7 +1318,7 @@ static inline void free_mem_obj_locked(struct smcinvoke_mem_obj *mem_obj)
 						&smcinvoke[SHMB_WORKER_THREAD]);
 			}
 		}
-	} else {
+	} else if (dmabuf_to_free) {
 		dma_buf_put(dmabuf_to_free);
 	}
 
@@ -804,11 +1346,45 @@ static void del_mem_map_obj_locked(struct kref *kref)
 
 	mem_obj->p_addr_len = 0;
 	mem_obj->p_addr = 0;
-	if (mem_obj->sgt)
-		dma_buf_unmap_attachment(mem_obj->buf_attach,
-				mem_obj->sgt, DMA_BIDIRECTIONAL);
-	if (mem_obj->buf_attach)
-		dma_buf_detach(mem_obj->dma_buf, mem_obj->buf_attach);
+	if (READ_ONCE(smcinvoke_aston_r7_guard)) {
+		struct sg_table *old_sgt = mem_obj->sgt;
+		struct dma_buf_attachment *old_att = mem_obj->buf_attach;
+		mem_obj->sgt = NULL;
+		mem_obj->buf_attach = NULL;
+		atomic64_inc(&g_aston_smci_obs.r7_clean_cnt);
+		if (old_sgt && old_att)
+			dma_buf_unmap_attachment_unlocked(old_att, old_sgt, DMA_BIDIRECTIONAL);
+		if (old_att)
+			dma_buf_detach(mem_obj->dma_buf, old_att);
+		if (kref_read(&mem_obj->mem_regn_ref_cnt) > 0 && mem_obj->shmbridge_handle) {
+			struct smcinvoke_shmbridge_deregister_pending_list *dentry;
+			dentry = kzalloc(sizeof(*dentry), GFP_KERNEL);
+			if (dentry) {
+				if (mem_obj->dma_buf)
+					get_dma_buf(mem_obj->dma_buf);
+				dentry->data.shmbridge_handle = mem_obj->shmbridge_handle;
+				dentry->data.dmabuf_to_free = mem_obj->dma_buf;
+				mem_obj->shmbridge_handle = 0;
+				mem_obj->stale_bridge_pending = false;
+				mutex_lock(&bridge_postprocess_lock);
+				list_add_tail(&dentry->list, &g_bridge_postprocess);
+				mutex_unlock(&bridge_postprocess_lock);
+				atomic64_inc(&g_aston_smci_obs.r7_defer_cnt);
+				__wakeup_postprocess_kthread(&smcinvoke[SHMB_WORKER_THREAD]);
+			} else {
+				/* C1: Never clear shmbridge_handle on OOM! Keep it attached to mem_obj and block remap
+				 * so free_mem_obj_locked deregisters the bridge (unlocked) BEFORE dma_buf_put! */
+				mem_obj->stale_bridge_pending = true;
+				atomic64_inc(&g_aston_smci_obs.r7_defer_oom_cnt);
+			}
+		}
+	} else {
+		if (mem_obj->sgt)
+			dma_buf_unmap_attachment_unlocked(mem_obj->buf_attach,
+					mem_obj->sgt, DMA_BIDIRECTIONAL);
+		if (mem_obj->buf_attach)
+			dma_buf_detach(mem_obj->dma_buf, mem_obj->buf_attach);
+	}
 
 	/*
 	 * mem_regn obj and mem_map obj are held into mem_obj structure which
@@ -1220,33 +1796,39 @@ static int smcinvoke_create_bridge(struct smcinvoke_mem_obj *mem_obj)
 	phys_addr_t phys = mem_obj->p_addr;
 	size_t size = mem_obj->p_addr_len;
 
+	(void)dmabuf;
+	(void)vmid_list;
+	(void)perms_list;
+	(void)nelems;
 	if (!qtee_shmbridge_is_enabled())
 		return 0;
 
-	ret = mem_buf_dma_buf_copy_vmperm(dmabuf, (int **)&vmid_list,
-			(int **)&perms_list, (int *)&nelems);
-	if (ret) {
-		pr_err("mem_buf_dma_buf_copy_vmperm failure, err=%d\n", ret);
-		return ret;
+	{
+		static int s_smci_log, s_smci_err_log;
+		bool do_log = (s_smci_log < 16);
+		if (do_log) {
+			s_smci_log++;
+			pr_info("smcinvoke_create_bridge[%d] enter: pid=%d comm=%s exp=%s phys=0x%llx size=0x%zx\n",
+				s_smci_log, current->pid, current->comm,
+				(dmabuf && dmabuf->exp_name) ? dmabuf->exp_name : "null",
+				(unsigned long long)phys, size);
+		}
+		ret = qtee_shmbridge_register(phys, size, NULL, NULL, 0,
+					      tz_perm, &mem_obj->shmbridge_handle);
+		if (do_log || (ret && s_smci_err_log < 16)) {
+			if (ret && !do_log)
+				s_smci_err_log++;
+			pr_info("smcinvoke_create_bridge[%d] done: phys=0x%llx size=0x%zx ret=%d handle=0x%llx\n",
+				s_smci_log, (unsigned long long)phys, size, ret,
+				(unsigned long long)mem_obj->shmbridge_handle);
+		}
 	}
-
-	if (mem_buf_dma_buf_exclusive_owner(dmabuf))
-		perms_list[0] = PERM_READ | PERM_WRITE;
-
-	ret = qtee_shmbridge_register(phys, size, vmid_list, perms_list, nelems,
-			tz_perm, &mem_obj->shmbridge_handle);
-
 	if (ret) {
 		pr_err("creation of shm bridge for mem_region_id %d failed ret %d\n",
-				mem_obj->mem_region_id, ret);
-		goto exit;
+		       mem_obj->mem_region_id, ret);
+		return ret;
 	}
-
-	trace_smcinvoke_create_bridge(mem_obj->shmbridge_handle, mem_obj->mem_region_id);
-exit:
-	kfree(perms_list);
-	kfree(vmid_list);
-	return ret;
+	return 0;
 }
 
 static int32_t smcinvoke_release_mem_obj_locked(void *buf, size_t buf_len)
@@ -1277,10 +1859,59 @@ static int32_t smcinvoke_map_mem_region(void *buf, size_t buf_len)
 	struct dma_buf_attachment *buf_attach = NULL;
 	struct sg_table *sgt = NULL;
 
-	if (msg->hdr.counts != OBJECT_COUNTS_PACK(0, 1, 1, 1) ||
-			(buf_len - msg->args[0].b.offset < msg->args[0].b.size)) {
-		pr_err("Invalid counts received for mapping mem obj\n");
-		return OBJECT_ERROR_INVALID;
+	{
+		size_t hdr_min = sizeof(*msg) + 3U * sizeof(msg->args[0]);
+		size_t wire_ob = offsetof(typeof(*ob), perms) + sizeof(ob->perms);
+		u32 r6_mask = 0;
+		if (msg->hdr.counts != OBJECT_COUNTS_PACK(0, 1, 1, 1))
+			r6_mask |= 0x01U;
+		if (buf_len < hdr_min)
+			r6_mask |= 0x02U;
+		if (msg->args[0].b.offset < hdr_min)
+			r6_mask |= 0x04U;
+		if (msg->args[0].b.offset > buf_len)
+			r6_mask |= 0x08U;
+		else if (msg->args[0].b.size > (buf_len - msg->args[0].b.offset))
+			r6_mask |= 0x10U;
+		if (msg->args[0].b.size < wire_ob)
+			r6_mask |= 0x20U;
+		if (msg->args[0].b.size < sizeof(*ob))
+			r6_mask |= 0x40U;
+		if (!IS_ALIGNED(msg->args[0].b.offset, __alignof__(*ob)))
+			r6_mask |= 0x80U;
+		if (r6_mask) {
+			atomic64_inc(&g_aston_smci_obs.r6_audit_cnt);
+			if (r6_mask == 0x40U)
+				atomic64_inc(&g_aston_smci_obs.r6_pad24_only_cnt);
+			if (atomic_cmpxchg(&g_aston_smci_obs.r6_last.write_busy, 0, 1) == 0) {
+				char ctmp[16];
+				int ci;
+				strscpy(ctmp, current->comm, sizeof(ctmp));
+				raw_write_seqcount_begin(&g_aston_smci_obs.r6_last.pub_seq);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.mask, r6_mask);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.counts, msg->hdr.counts);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.buf_len, (u64)buf_len);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.b_offset, msg->args[0].b.offset);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.b_size, msg->args[0].b.size);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.pid, current->tgid);
+				WRITE_ONCE(g_aston_smci_obs.r6_last.tid, current->pid);
+				for (ci = 0; ci < (int)sizeof(ctmp); ci++)
+					WRITE_ONCE(g_aston_smci_obs.r6_last.comm[ci], ctmp[ci]);
+				raw_write_seqcount_end(&g_aston_smci_obs.r6_last.pub_seq);
+				atomic_set_release(&g_aston_smci_obs.r6_last.write_busy, 0);
+			}
+		}
+		if (READ_ONCE(smcinvoke_aston_r6_guard)) {
+			if (r6_mask & ~0x40U) {
+				atomic64_inc(&g_aston_smci_obs.r6_reject_cnt);
+				pr_err("smcinvoke R6 rejected invalid map_mem_region bounds mask=0x%x\n", r6_mask);
+				return OBJECT_ERROR_INVALID;
+			}
+		} else if (msg->hdr.counts != OBJECT_COUNTS_PACK(0, 1, 1, 1) ||
+			   (buf_len - msg->args[0].b.offset < msg->args[0].b.size)) {
+			pr_err("Invalid counts received for mapping mem obj\n");
+			return OBJECT_ERROR_INVALID;
+		}
 	}
 	/* args[0] = BO, args[1] = OI, args[2] = OO */
 	ob = buf + msg->args[0].b.offset;
@@ -1294,6 +1925,12 @@ static int32_t smcinvoke_map_mem_region(void *buf, size_t buf_len)
 		pr_err("Memory object not found\n");
 		return OBJECT_ERROR_BADOBJ;
 	}
+	if (READ_ONCE(smcinvoke_aston_r7_guard) && mem_obj->stale_bridge_pending) {
+		atomic64_inc(&g_aston_smci_obs.r7_defer_oom_block_cnt);
+		mutex_unlock(&g_smcinvoke_lock);
+		pr_err("smcinvoke R7 blocked remap while OOM stale bridge pending\n");
+		return OBJECT_ERROR_KMEM;
+	}
 
 	if (!mem_obj->p_addr) {
 		kref_init(&mem_obj->mem_map_obj_ref_cnt);
@@ -1306,7 +1943,7 @@ static int32_t smcinvoke_map_mem_region(void *buf, size_t buf_len)
 		}
 		mem_obj->buf_attach = buf_attach;
 
-		sgt = dma_buf_map_attachment(buf_attach, DMA_BIDIRECTIONAL);
+		sgt = dma_buf_map_attachment_unlocked(buf_attach, DMA_BIDIRECTIONAL);
 		if (IS_ERR(sgt)) {
 			pr_err("mapping dma buffers failed, ret: %d\n",
 					PTR_ERR(sgt));
@@ -1315,13 +1952,22 @@ static int32_t smcinvoke_map_mem_region(void *buf, size_t buf_len)
 		}
 		mem_obj->sgt = sgt;
 
-		/* contiguous only => nents=1 */
-		if (sgt->nents != 1) {
+		/* contiguous only => nents=1 (and orig_nents=1 + direct PA + dmabuf bounds when r8_guard=1) */
+		if (sgt->nents != 1 ||
+		    (READ_ONCE(smcinvoke_aston_r8_guard) &&
+		     (sgt->orig_nents != 1 ||
+		      iommu_get_domain_for_dev(&smcinvoke_pdev->dev) != NULL ||
+		      !mem_obj->dma_buf ||
+		      sgt->sgl->length == 0 ||
+		      sgt->sgl->length > mem_obj->dma_buf->size ||
+		      sg_dma_len(sgt->sgl) != sgt->sgl->length))) {
+			if (READ_ONCE(smcinvoke_aston_r8_guard))
+				atomic64_inc(&g_aston_smci_obs.r8_reject_cnt);
 			ret = OBJECT_ERROR_INVALID;
-			pr_err("sg enries are not contigous, ret: %d\n", ret);
+			pr_err("sg entries not physically contiguous or invalid length, ret: %d\n", ret);
 			goto out;
 		}
-		mem_obj->p_addr = sg_dma_address(sgt->sgl);
+		mem_obj->p_addr = READ_ONCE(smcinvoke_aston_r8_guard) ? sg_phys(sgt->sgl) : sg_dma_address(sgt->sgl);
 		mem_obj->p_addr_len = sgt->sgl->length;
 		if (!mem_obj->p_addr) {
 			ret = OBJECT_ERROR_INVALID;
@@ -1378,14 +2024,27 @@ static int32_t smcinvoke_sleep(void *buf, size_t buf_len)
     struct smcinvoke_tzcb_req *msg = buf;
     uint32_t sleepTimeMs_val = 0;
 
-    if (msg->hdr.counts != OBJECT_COUNTS_PACK(1, 0, 0, 0) ||
-       (buf_len - msg->args[0].b.offset < msg->args[0].b.size)) {
-         pr_err("Invalid counts received for sleeping in hlos\n");
-         return OBJECT_ERROR_INVALID;
+    if (READ_ONCE(smcinvoke_aston_r6_guard)) {
+         size_t hdr_min = sizeof(*msg) + sizeof(msg->args[0]);
+         if (msg->hdr.counts != OBJECT_COUNTS_PACK(1, 0, 0, 0) ||
+             buf_len < hdr_min ||
+             msg->args[0].b.offset < hdr_min ||
+             msg->args[0].b.offset > buf_len ||
+             msg->args[0].b.size > (buf_len - msg->args[0].b.offset) ||
+             msg->args[0].b.size < sizeof(uint32_t)) {
+              atomic64_inc(&g_aston_smci_obs.r6_reject_cnt);
+              pr_err("smcinvoke R6 rejected invalid sleep bounds\n");
+              return OBJECT_ERROR_INVALID;
+         }
+         memcpy(&sleepTimeMs_val, buf + msg->args[0].b.offset, sizeof(uint32_t));
+    } else {
+         if (msg->hdr.counts != OBJECT_COUNTS_PACK(1, 0, 0, 0) ||
+            (buf_len - msg->args[0].b.offset < msg->args[0].b.size)) {
+              pr_err("Invalid counts received for sleeping in hlos\n");
+              return OBJECT_ERROR_INVALID;
+         }
+         sleepTimeMs_val = *((uint32_t *)(buf + msg->args[0].b.offset));
     }
-
-    /* Time in miliseconds is expected from tz */
-    sleepTimeMs_val = *((uint32_t *)(buf + msg->args[0].b.offset));
     msleep(sleepTimeMs_val);
     return OBJECT_OK;
 }
@@ -1429,6 +2088,53 @@ static int invoke_cmd_handler(int cmd, phys_addr_t in_paddr, size_t in_buf_len,
 		struct qtee_shm *out_shm)
 {
 	int ret = 0;
+	u64 cseq = (u64)atomic64_inc_return(&g_aston_smci_obs.call_seq);
+	u64 enter_ns = ktime_get_ns();
+	int act_slot = -1, si, ci;
+	u32 req_tzh = 0, req_op = 0, req_cnt = 0;
+	s32 req_cb_res = 0;
+
+	if (cmd == SMCINVOKE_CB_RSP_CMD) {
+		if (out_buf && out_buf_len >= sizeof(struct smcinvoke_tzcb_req)) {
+			const struct smcinvoke_tzcb_req *cbr = (const struct smcinvoke_tzcb_req *)out_buf;
+			req_tzh = cbr->hdr.tzhandle;
+			req_op = cbr->hdr.op;
+			req_cnt = cbr->hdr.counts;
+			req_cb_res = cbr->result;
+		}
+	} else if (in_shm && in_shm->vaddr && in_buf_len >= sizeof(struct smcinvoke_msg_hdr)) {
+		const struct smcinvoke_msg_hdr *imh = (const struct smcinvoke_msg_hdr *)in_shm->vaddr;
+		req_tzh = imh->tzhandle;
+		req_op = imh->op;
+		req_cnt = imh->counts;
+	}
+
+	atomic_inc(&g_aston_smci_obs.inflight);
+	for (si = 0; si < 8; si++) {
+		if (atomic_cmpxchg(&g_aston_smci_obs.act[si].in_use, 0, 1) == 0) {
+			struct aston_smci_active *a = &g_aston_smci_obs.act[si];
+			char comm_tmp[16];
+			strscpy(comm_tmp, current->comm, sizeof(comm_tmp));
+			raw_write_seqcount_begin(&a->pub_seq);
+			WRITE_ONCE(a->call_seq, cseq);
+			WRITE_ONCE(a->cmd, cmd);
+			WRITE_ONCE(a->pid, current->tgid);
+			WRITE_ONCE(a->tid, current->pid);
+			WRITE_ONCE(a->cpu, raw_smp_processor_id());
+			for (ci = 0; ci < (int)sizeof(a->comm); ci++)
+				WRITE_ONCE(a->comm[ci], comm_tmp[ci]);
+			WRITE_ONCE(a->enter_ns, enter_ns);
+			WRITE_ONCE(a->msg_tzhandle, req_tzh);
+			WRITE_ONCE(a->msg_op, req_op);
+			WRITE_ONCE(a->msg_counts, req_cnt);
+			WRITE_ONCE(a->cb_result, req_cb_res);
+			raw_write_seqcount_end(&a->pub_seq);
+			act_slot = si;
+			break;
+		}
+	}
+	if (act_slot < 0)
+		atomic64_inc(&g_aston_smci_obs.act_overflow);
 
 	switch (cmd) {
 	case SMCINVOKE_INVOKE_CMD_LEGACY:
@@ -1448,7 +2154,7 @@ static int invoke_cmd_handler(int cmd, phys_addr_t in_paddr, size_t in_buf_len,
 	case SMCINVOKE_CB_RSP_CMD:
 		if (legacy_smc_call)
 			qtee_shmbridge_flush_shm_buf(out_shm);
-		ret = qcom_scm_invoke_callback_response(virt_to_phys(out_buf), out_buf_len,
+		ret = qcom_scm_invoke_callback_response(out_paddr, out_buf_len,
 				result, response_type, data);
 		if (legacy_smc_call) {
 			qtee_shmbridge_inv_shm_buf(in_shm);
@@ -1461,6 +2167,56 @@ static int invoke_cmd_handler(int cmd, phys_addr_t in_paddr, size_t in_buf_len,
 		break;
 	}
 
+	{
+		u64 dseq = (u64)atomic64_inc_return(&g_aston_smci_obs.done_seq);
+		struct aston_smci_hist *h = &g_aston_smci_obs.hist[(dseq - 1ULL) & 7ULL];
+		u32 inb_tzh = 0, inb_op = 0, inb_cnt = 0;
+		if (!ret && response_type && *response_type == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED &&
+		    out_buf && out_buf_len >= sizeof(struct smcinvoke_tzcb_req)) {
+			const struct smcinvoke_tzcb_req *icb = (const struct smcinvoke_tzcb_req *)out_buf;
+			inb_tzh = icb->hdr.tzhandle;
+			inb_op = icb->hdr.op;
+			inb_cnt = icb->hdr.counts;
+		}
+		if (atomic_cmpxchg(&h->write_busy, 0, 1) == 0) {
+			char comm_tmp[16];
+			strscpy(comm_tmp, current->comm, sizeof(comm_tmp));
+			raw_write_seqcount_begin(&h->pub_seq);
+			WRITE_ONCE(h->call_seq, cseq);
+			WRITE_ONCE(h->cmd, cmd);
+			WRITE_ONCE(h->pid, current->tgid);
+			WRITE_ONCE(h->tid, current->pid);
+			WRITE_ONCE(h->cpu, raw_smp_processor_id());
+			for (ci = 0; ci < (int)sizeof(h->comm); ci++)
+				WRITE_ONCE(h->comm[ci], comm_tmp[ci]);
+			WRITE_ONCE(h->enter_ns, enter_ns);
+			WRITE_ONCE(h->done_ns, ktime_get_ns());
+			WRITE_ONCE(h->ret, ret);
+			WRITE_ONCE(h->resp_type, response_type ? *response_type : 0ULL);
+			WRITE_ONCE(h->result, result ? *result : 0);
+			WRITE_ONCE(h->msg_tzhandle, req_tzh);
+			WRITE_ONCE(h->msg_op, req_op);
+			WRITE_ONCE(h->msg_counts, req_cnt);
+			WRITE_ONCE(h->cb_result, req_cb_res);
+			WRITE_ONCE(h->inb_tzhandle, inb_tzh);
+			WRITE_ONCE(h->inb_op, inb_op);
+			WRITE_ONCE(h->inb_counts, inb_cnt);
+			raw_write_seqcount_end(&h->pub_seq);
+			atomic_set_release(&h->write_busy, 0);
+		} else {
+			atomic64_inc(&g_aston_smci_obs.hist_dropped);
+		}
+		if (act_slot >= 0) {
+			struct aston_smci_active *a = &g_aston_smci_obs.act[act_slot];
+			if (READ_ONCE(a->call_seq) == cseq) {
+				raw_write_seqcount_begin(&a->pub_seq);
+				WRITE_ONCE(a->call_seq, 0ULL);
+				raw_write_seqcount_end(&a->pub_seq);
+				atomic_set_release(&a->in_use, 0);
+			}
+		}
+	}
+	atomic_dec(&g_aston_smci_obs.inflight);
 	trace_invoke_cmd_handler(cmd, *response_type, *result, ret);
 	return ret;
 }
@@ -1479,11 +2235,20 @@ static void process_tzcb_req(void *buf, size_t buf_len, struct file **arr_filp)
 	struct smcinvoke_server_info *srvr_info = NULL;
 
 	if (buf_len < sizeof(struct smcinvoke_tzcb_req)) {
-		pr_err("smaller buffer length : %u\n", buf_len);
+		pr_err("smaller buffer length : %zu\n", buf_len);
 		return;
 	}
 
 	cb_req = buf;
+	if (READ_ONCE(smcinvoke_aston_r6_guard)) {
+		size_t n_args = OBJECT_COUNTS_TOTAL(cb_req->hdr.counts);
+		if (n_args > 64U || buf_len - sizeof(*cb_req) < n_args * sizeof(cb_req->args[0])) {
+			atomic64_inc(&g_aston_smci_obs.r6_reject_cnt);
+			pr_err("smcinvoke R6 rejected truncated tzcb args table (n=%zu len=%zu)\n", n_args, buf_len);
+			cb_req->result = OBJECT_ERROR_INVALID;
+			return;
+		}
+	}
 
 	/* check whether it is to be served by kernel or userspace */
 	if (TZHANDLE_IS_KERNEL_OBJ(cb_req->hdr.tzhandle)) {
@@ -2810,7 +3575,7 @@ static int smcinvoke_probe(struct platform_device *pdev)
 		pr_err("chrdev_region failed %d for %s\n", rc, SMCINVOKE_DEV);
 		goto exit_destroy_wkthread;
 	}
-	driver_class = class_create(THIS_MODULE, SMCINVOKE_DEV);
+	driver_class = class_create(SMCINVOKE_DEV);
 	if (IS_ERR(driver_class)) {
 		rc = -ENOMEM;
 		pr_err("class_create failed %d\n", rc);
@@ -2843,6 +3608,8 @@ static int smcinvoke_probe(struct platform_device *pdev)
 		pr_err("failed to get qseecom kernel func ops %d", rc);
 	}
 #endif
+	if (!g_aston_smci_proc)
+		g_aston_smci_proc = proc_create_single("aston_smcinvoke_state", 0400, NULL, aston_smcinvoke_state_show);
 	__wakeup_postprocess_kthread(&smcinvoke[ADCI_WORKER_THREAD]);
 	return 0;
 
@@ -2857,16 +3624,19 @@ exit_destroy_wkthread:
 	return rc;
 }
 
-static int smcinvoke_remove(struct platform_device *pdev)
+static void smcinvoke_remove(struct platform_device *pdev)
 {
 	int count = 1;
 
+	if (g_aston_smci_proc) {
+		proc_remove(g_aston_smci_proc);
+		g_aston_smci_proc = NULL;
+	}
 	smcinvoke_destroy_kthreads();
 	cdev_del(&smcinvoke_cdev);
 	device_destroy(driver_class, smcinvoke_device_no);
 	class_destroy(driver_class);
 	unregister_chrdev_region(smcinvoke_device_no, count);
-	return 0;
 }
 
 static int __maybe_unused smcinvoke_suspend(struct platform_device *pdev,
@@ -2921,4 +3691,6 @@ module_exit(smcinvoke_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("SMC Invoke driver");
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+MODULE_IMPORT_NS("ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+
+MODULE_IMPORT_NS("DMA_BUF");

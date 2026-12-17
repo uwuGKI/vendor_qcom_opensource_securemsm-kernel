@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/firmware.h>
 #include <linux/elf.h>
+#include <linux/qtee_shmbridge.h>
 #include "smcinvoke.h"
 #include "smcinvoke_object.h"
 #include "IClientEnv.h"
