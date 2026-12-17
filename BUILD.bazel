@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0
+
+load("//build/kernel/kleaf:kernel.bzl", "ddk_module")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "smcinvoke_headers",
+    srcs = glob(["smcinvoke/*.h"]),
+)
+
+_COMMON_COPTS = [
+    "-Wno-missing-prototypes",
+    "-Wno-unused-function",
+    "-Wno-unused-variable",
+    "-Wno-unused-but-set-variable",
+    "-Wno-format",
+]
+
+ddk_module(
+    name = "qseecom_proxy",
+    srcs = ["qseecom/qseecom_proxy.c"],
+    out = "qseecom_proxy.ko",
+    copts = _COMMON_COPTS + ["-DCONFIG_QSEECOM_PROXY=1"],
+    kernel_build = "//device/oneplus/aston:aston_kernel",
+    deps = [
+        "//vendor/qcom/opensource/platform-drivers:kalama_compat_headers",
+        "//vendor/qcom/opensource/platform-drivers:shared_compat_headers",
+        "//vendor/qcom/opensource/platform-drivers:tmecom_intf",
+    ],
+)
+
+ddk_module(
+    name = "smcinvoke_dlkm",
+    srcs = [
+        "smcinvoke/smcinvoke.c",
+        "smcinvoke/smcinvoke_kernel.c",
+    ],
+    out = "smcinvoke_dlkm.ko",
+    hdrs = glob(["smcinvoke/*.h"]),
+    copts = _COMMON_COPTS + ["-DCONFIG_QSEECOM_PROXY=1"],
+    includes = ["smcinvoke"],
+    kernel_build = "//device/oneplus/aston:aston_kernel",
+    deps = [
+        "//vendor/qcom/opensource/platform-drivers:kalama_compat_headers",
+        ":qseecom_proxy",
+    ],
+)
+
+ddk_module(
+    name = "hwkm",
+    srcs = ["hwkm/hwkm.c"],
+    hdrs = ["hwkm/hwkmregs.h"],
+    out = "hwkm.ko",
+    copts = _COMMON_COPTS + ["-DCONFIG_QTI_HW_KEY_MANAGER=1", "-DCONFIG_QTI_HW_KEY_MANAGER_V1=1"],
+    includes = ["hwkm"],
+    kernel_build = "//device/oneplus/aston:aston_kernel",
+    deps = [
+        "//vendor/qcom/opensource/platform-drivers:kalama_compat_headers",
+        "//vendor/qcom/opensource/platform-drivers:shared_compat_headers",
+        "//vendor/qcom/opensource/platform-drivers:tmecom_intf",
+    ],
+)

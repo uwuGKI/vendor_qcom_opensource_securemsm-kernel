@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(src)/../../shared_compat/include
+ccflags-y += -DCONFIG_QTI_HW_KEY_MANAGER=1
+KBUILD_EXTRA_SYMBOLS += $(abspath $(obj)/../../msm-kalama)/tmecom_intf_Module.symvers
+obj-m += hwkm.o
